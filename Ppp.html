@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VibeVox Phone Tryout</title>
+<style>
+body{margin:0;background:#15151c;color:#eee;font:16px system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:20px}
+section{background:#22222d;border-radius:12px;padding:14px;margin:12px 0}
+h1{margin:0}h2{font-size:16px;margin:0 0 10px}
+input,button{font:inherit;box-sizing:border-box;width:100%;padding:12px;border-radius:8px;border:1px solid #555;background:#15151c;color:#eee;margin-top:8px}
+button{background:#7c5cff;border:0;font-weight:600}button:disabled{opacity:.4}
+p{margin:8px 0 0;color:#bbb;font-size:14px}
+</style></head><body><main>
+<h1>VibeVox v3</h1><p>Unofficial style effects. They don't copy anyone's voice.</p>
+<section><h2>1. Record your vocal</h2>
+<button id="rec">Record</button>
+<p>Or choose a saved recording:</p>
+<input type="file" id="file" accept="audio/*" aria-label="Choose a vocal recording">
+<p id="info">One voice, no beat. Up to 30 seconds.</p></section>
+<section><h2>2. Say a style</h2>
+<input id="cmd" placeholder="make me sound like yeat" aria-label="Style command"><button id="go">Apply</button>
+<p id="reply" aria-live="polite">Type, or tap your keyboard's mic to talk. Styles: yeat, travis, t-pain, carti, clean. Also: more reverb, less echo, key of F sharp minor.</p></section>
+<section><h2>3. Listen</h2>
+<audio id="player" controls playsinline hidden style="width:100%"></audio><button id="orig" disabled>Play original</button><button id="fx" disabled>Play with effect</button><button id="stop">Stop</button>
+<p id="status" aria-live="polite">Add a vocal first. If you hear nothing, check volume and silent mode.</p></section>
+</main>
+<script id="dsp">
+const defaults={tune:0,speed:0,shift:0,drive:0,lowcut:80,air:0,echo:0,reverb:0,key:0,minor:false,chromatic:true};
+//            tune speed shift drive lowcut air echo reverb
+const presets={yeat:[1,0,0,.35,150,.6,.2,.25],travis:[1,5,0,.2,120,.4,.35,.4],pain:[1,0,0,.05,100,.5,.1,.15],carti:[.8,10,3,.25,180,.7,.15,.2],clean:[0,0,0,0,80,0,0,0]};
+function applyCommand(text,s){
+  const t=text.toLowerCase();let r='';
+  const name=['yeat','travis','pain','carti','clean'].find(n=>t.includes(n))||(t.includes('reset')?'clean':null);
+  if(name){['tune','speed','shift','drive','lowcut','air','echo','reverb'].forEach((k,i)=>s[k]=presets[name][i]);r=(name==='pain'?'T-Pain':name)+' style on. ';}
+  const step=/less|lower/.test(t)?-.15:t.includes('more')?.15:0;
+  for(const [word,k] of [['reverb','reverb'],['echo','echo'],['distortion','drive'],['tune','tune'],['air','air']])
+    if(step&&new RegExp('\\b'+word).test(t)){s[k]=Math.min(1,Math.max(0,s[k]+step));r+='Changed '+word+'. ';}
+  const m=t.match(/key of ([a-g])(\s*#|\s*sharp|\s*flat|b\b)?/);
+  if(m){let v={a:9,b:11,c:0,d:2,e:4,f:5,g:7}[m[1]];const x=(m[2]||'').trim();if(x==='#'||x==='sharp')v++;else if(x)v--;
+    s.key=(v+12)%12;s.minor=t.includes('minor');s.chromatic=false;r+='Key set. ';}
+  return r;
+}
+function nearest(note,s){
+  if(s.chromatic)return Math.round(note);
+  const sc=s.minor?[0,2,3,5,7,8,10]:[0,2,4,5,7,9,11];let out=Math.round(note),d=99;
+  for(let m=Math.floor(note)-3;m<=note+3;m++)if(sc.includes(((m-s.key)%12+12)%12)&&Math.abs(m-note)<d){d=Math.abs(m-note);out=m;}
+  return out;
+}
+function detect(x,sr){
+  const lo=Math.floor(sr/800),hi=Math.floor(sr/70),n=x.length-hi,d=new Float32Array(hi+1).fill(1);let sum=0;
+  for(let tau=1;tau<=hi;tau++){let a=0;for(let i=0;i<n;i+=2){const q=x[i]-x[i+tau];a+=q*q;}sum+=a;d[tau]=sum>0?a*tau/sum:1;}
+  for(let tau=lo;tau<hi;tau++)if(d[tau]<.15){while(tau+1<hi&&d[tau+1]<d[tau])tau++;
+    const a=d[tau-1],b=d[tau],c=d[tau+1],den=a-2*b+c;return sr/(tau+(den?.5*(a-c)/den:0));}
+  return 0;
+}
+function autoKey(notes){
+  let best={key:0,minor:true},top=-1e9;
+  for(let key=0;key<12;key++)for(const minor of [true,false]){
+    const sc=minor?[0,2,3,5,7,8,10]:[0,2,4,5,7,9,11];let score=0;
+    for(const n of notes){const pc=((n-key)%12+12)%12;let w=0;
+      for(const i of sc){const d=Math.min(Math.abs(pc-i),12-Math.abs(pc-i));w=Math.max(w,1-d*2);}
+      const r=Math.round(pc)%12;score+=w+(r===0?.15:r===7?.08:0);}
+    if(score>top){top=score;best={key,minor};}
+  }
+  return best;
+}
+// Offline autotune: track pitch, then rebuild the voice one cycle at a time (PSOLA)
+function autotune(input,sr,s){
+  const N=input.length,hop=Math.round(sr*.01),size=Math.round(sr*.04),raw=[];
+  const frame=new Float32Array(size);
+  for(let c=0;c<N;c+=hop){
+    let e=0;for(let i=0;i<size;i++){const j=c-size/2+i|0;frame[i]=j>=0&&j<N?input[j]:0;e+=frame[i]*frame[i];}
+    raw.push(Math.sqrt(e/size)>.01?detect(frame,sr):0);
+  }
+  const f0=raw.map((v,i)=>{const w=[-2,-1,0,1,2].map(k=>raw[i+k]||0).sort((a,b)=>a-b);return w[2];});
+  const notes=f0.filter(v=>v).map(v=>69+12*Math.log2(v/440));
+  const sc=s.chromatic?{...s,...autoKey(notes),chromatic:false}:s;
+  const coef=s.speed>0?1-Math.exp(-10/s.speed):1;
+  let cur=null,held=null;
+  const ratios=f0.map(v=>{
+    if(!v){cur=held=null;return 1;}
+    const note=69+12*Math.log2(v/440)+s.shift;let t=nearest(note,sc);
+    if(held!==null&&Math.abs(note-held)<Math.abs(note-t)+.25)t=held;
+    held=t;cur=cur===null?t:cur+(t-cur)*coef;
+    return 2**((s.shift+(cur-note)*s.tune)/12);
+  });
+  if(!s.tune&&!s.shift)return input;
+  const at=t=>Math.min(f0.length-1,Math.round(t/hop));
+  const period=t=>f0[at(t)]?sr/f0[at(t)]:hop;
+  const marks=[];let m=0,was=false;
+  while(m<N){
+    const P=period(m),voiced=!!f0[at(m)];
+    if(voiced){ // lock each mark to the same point in the wave
+      const r=Math.round(P*(was?.15:.5));let bi=Math.round(m),bv=-1e9;
+      for(let i=Math.max(0,Math.round(m)-r);i<=Math.min(N-1,Math.round(m)+r);i++){
+        if(marks.length&&i<=marks[marks.length-1].t+P*.5)continue;
+        if(input[i]>bv){bv=input[i];bi=i;}}
+      m=bi;
+    }
+    marks.push({t:Math.round(m),p:Math.round(P),voiced});was=voiced;m+=Math.round(P);
+  }
+  const out=new Float32Array(N),sum=new Float32Array(N);
+  let ts=0,k=0;
+  while(ts<N){
+    while(k+1<marks.length&&Math.abs(marks[k+1].t-ts)<=Math.abs(marks[k].t-ts))k++;
+    const g=marks[k],L=g.p;
+    for(let i=-L;i<L;i++){const from=g.t+i,to=Math.round(ts)+i;if(from<0||from>=N||to<0||to>=N)continue;
+      const w=.5+.5*Math.cos(Math.PI*i/L);out[to]+=input[from]*w;sum[to]+=w;}
+    ts+=g.voiced?L/ratios[at(ts)]:L;
+  }
+  for(let i=0;i<N;i++)out[i]/=Math.max(sum[i],.5);
+  return out;
+}
+function render(raw,sr,s){
+  const len=raw.length+Math.floor(sr*1.5),input=new Float32Array(raw.length);
+  let px=0,py=0,mx=0;const dc=1/(1+2*Math.PI*50/sr);
+  for(let i=0;i<raw.length;i++){py=dc*(py+raw[i]-px);px=raw[i];input[i]=py;mx=Math.max(mx,Math.abs(py));}
+  const gain=Math.min(8,.7/(mx||1)),fade=Math.floor(sr*.03);
+  for(let i=0;i<input.length;i++)input[i]*=gain*Math.min(1,i/fade,(input.length-1-i)/fade);
+  const tuned=autotune(input,sr,s),out=new Float32Array(len);
+  const delay=new Float32Array(Math.floor(sr*.28));
+  const combs=[.0297,.0371,.0411,.0437].map(t=>({b:new Float32Array(Math.floor(sr*t)),i:0,l:0}));
+  let dl=0,hx=0,hy=0,lp=0,env=0;
+  const a=1/(1+2*Math.PI*s.lowcut/sr);
+  for(let n=0;n<len;n++){
+    let y=n<tuned.length?tuned[n]:0;
+    hy=a*(hy+y-hx);hx=y;y=hy;
+    const lv=Math.abs(y);env+=(lv-env)*(lv>env?.01:.0005);
+    if(env>.18)y*=Math.pow(.18/env,.6);                     // compressor
+    y*=1.4;
+    lp+=(1-Math.exp(-2*Math.PI*5000/sr))*(y-lp);y+=(y-lp)*s.air*.8;
+    const k=1+s.drive*4;y=y*(1-s.drive)+Math.tanh(y*k)/Math.tanh(k)*s.drive;
+    const e=delay[dl];delay[dl]=y+e*.3;dl=(dl+1)%delay.length;y+=e*s.echo*.7;
+    let v=0;for(const c of combs){const o=c.b[c.i];c.l+=(o-c.l)*.4;c.b[c.i]=y+c.l*.77;c.i=(c.i+1)%c.b.length;v+=o;}
+    out[n]=y+v*s.reverb*.15;
+  }
+  let peak=0;for(const v of out)peak=Math.max(peak,Math.abs(v));
+  if(peak>0)for(let i=0;i<len;i++)out[i]*=.9/peak;
+  return out;
+}
+</script>
+<script>
+const $=id=>document.getElementById(id),settings={...defaults};
+let ctx,voice,rate,wet,node;
+const audio=()=>ctx||(ctx=new (window.AudioContext||window.webkitAudioContext)());
+function stop(){$('player').pause()}
+function wav(data,sr){
+  const v=new DataView(new ArrayBuffer(44+data.length*2));
+  const str=(o,s)=>[...s].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  str(0,'RIFF');v.setUint32(4,36+data.length*2,true);str(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,sr,true);v.setUint32(28,sr*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);str(36,'data');v.setUint32(40,data.length*2,true);
+  data.forEach((x,i)=>v.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true));
+  return new Blob([v],{type:'audio/wav'});
+}
+function session(type){try{if(navigator.audioSession)navigator.audioSession.type=type}catch(e){}}
+let url;
+function play(data){
+  stop();session('playback');const el=$('player');if(url)URL.revokeObjectURL(url);
+  url=URL.createObjectURL(wav(data,rate));el.src=url;el.hidden=false;
+  let peak=0;for(const x of data)peak=Math.max(peak,Math.abs(x));
+  const level=' Sound level: '+Math.round(peak*100)+'%.';
+  $('status').textContent='Ready.'+level;
+  el.play().then(()=>$('status').textContent='Playing.'+level).catch(()=>$('status').textContent='Tap play on the audio player.'+level);
+}
+async function load(f,label){
+  stop();$('orig').disabled=$('fx').disabled=true;$('info').textContent='Loading...';
+  try{const b=await audio().decodeAudioData(await f.arrayBuffer());rate=b.sampleRate;
+    voice=b.getChannelData(0).slice(0,rate*30);wet=null;$('orig').disabled=$('fx').disabled=false;
+    $('info').textContent=label;$('status').textContent='Ready.';
+  }catch(err){voice=null;$('info').textContent="Couldn't read that file. Try recording again, or use an m4a, mp3 or wav.";}
+}
+$('file').onchange=e=>{const f=e.target.files[0];if(f)load(f,'Loaded '+f.name)};
+let recorder,timer,busy=false;
+$('rec').onclick=async()=>{
+  if(recorder&&recorder.state==='recording'){recorder.stop();return;}
+  if(busy)return;busy=true;stop();audio().resume();let stream;
+  try{
+    session('play-and-record');
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    const parts=[];recorder=new MediaRecorder(stream);
+    recorder.ondataavailable=e=>parts.push(e.data);
+    recorder.onstop=()=>{clearTimeout(timer);stream.getTracks().forEach(t=>t.stop());busy=false;
+      $('rec').textContent='Record';$('file').disabled=false;load(new Blob(parts,{type:recorder.mimeType}),'Recording ready.');};
+    recorder.start();timer=setTimeout(()=>{if(recorder.state==='recording')recorder.stop()},30000);
+    voice=null;$('orig').disabled=$('fx').disabled=$('file').disabled=true;
+    $('rec').textContent='Stop recording';$('info').textContent='Recording...';
+  }catch(err){if(stream)stream.getTracks().forEach(t=>t.stop());busy=false;
+    $('info').textContent="Couldn't use the mic. Open this page over https in your phone's browser and allow microphone access.";}
+};
+function apply(){const r=applyCommand($('cmd').value,settings);if(r){wet=null;stop();$('cmd').value='';}
+  $('reply').textContent=r?r+'Tap Play with effect.':"I didn't get that. Try: yeat, travis, t-pain, carti, clean, more reverb.";}
+$('go').onclick=apply;$('cmd').onkeydown=e=>{if(e.key==='Enter')apply()};
+$('orig').onclick=()=>play(voice);
+$('fx').onclick=()=>{audio().resume();$('status').textContent='Processing, give it a moment...';
+  setTimeout(()=>{if(!voice)return;wet=wet||render(voice,rate,settings);play(wet);},50);};
+$('stop').onclick=stop;
+</script></body></html>
